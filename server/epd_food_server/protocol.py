@@ -37,10 +37,10 @@ STATUS_NAMES = {
     0x07: "BAD_CRC",
 }
 
-# 位图资源槽位：日程标题 0x00/0x01；食品名称 0x10–0x13
+# 位图资源槽位：日程标题 0x00–0x02（按行从上到下）；食品名称 0x10–0x13
 FOOD_SLOT_BASE = 0x10
 MAX_FOODS = 4
-MAX_SCHEDULES = 2
+MAX_SCHEDULES = 3
 
 # 推荐尺寸（与固件网页布局一致）
 FOOD_BITMAP_WIDTH = 152

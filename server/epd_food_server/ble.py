@@ -259,7 +259,7 @@ class EpdSession:
         ),
         commit_flags: int = protocol.COMMIT_DEFAULT,
     ) -> None:
-        """BEGIN → 逐资源 BITMAP（日程标题 0x00/0x01，食品名称 0x10+，末片等 42 OK）→ COMMIT。
+        """BEGIN → 逐资源 BITMAP（日程标题 0x00–0x02，食品名称 0x10+，末片等 42 OK）→ COMMIT。
 
         传输成功校验：BEGIN/每个位图末片/COMMIT 都必须等到设备 OK 应答，
         任一环节非 OK、超时或写入失败即视为传输失败——发送 ABORT 清理

@@ -712,7 +712,7 @@ class Pusher:
     def _fetch_schedules(
         self,
     ) -> tuple[list[protocol.ScheduleRecord], list[bytes]]:
-        """拉取 CalDAV 日程并渲染标题位图（槽 0x00/0x01，320×20）。
+        """拉取 CalDAV 日程并渲染标题位图（槽 0x00–0x02，320×20）。
 
         展示策略是「最近 N 条」而非「最近 N 天内」：拉取窗口向前回看
         SCHEDULE_LOOKBACK_DAYS（跨天日程可能几天前已开始）、向后放到

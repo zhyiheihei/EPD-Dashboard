@@ -252,17 +252,20 @@ def test_pusher_schedules_fetch_and_render():
     assert "周五" in events[0].summary or bitmaps[0]
 
 
-def test_pusher_selects_nearest_two_not_recent_days():
+def test_pusher_selects_nearest_schedules_not_recent_days():
     """展示策略是最近的 MAX_SCHEDULES 条，而非某个 N 天窗口内的。"""
     now = datetime.now(timezone.utc)
     events = [
         CalEvent(summary="远期会议", start_utc=now + timedelta(days=180)),
+        CalEvent(summary="更远", start_utc=now + timedelta(days=120)),
         CalEvent(summary="次近", start_utc=now + timedelta(days=100)),
         CalEvent(summary="最近", start_utc=now + timedelta(days=90)),
     ]
     pusher = make_schedule_pusher(events)
     schedules, _ = pusher._fetch_schedules()
+    assert len(schedules) == protocol.MAX_SCHEDULES
     assert [s.start_utc for s in schedules] == [
+        int(events[3].start_utc.timestamp()),
         int(events[2].start_utc.timestamp()),
         int(events[1].start_utc.timestamp()),
     ]
@@ -372,9 +375,9 @@ def test_schedule_slots_within_protocol_limits():
     ]
     pusher = make_schedule_pusher(events)
     schedules, bitmaps = pusher._fetch_schedules()
-    assert len(schedules) <= protocol.MAX_SCHEDULES
-    assert len(bitmaps) <= protocol.MAX_SCHEDULES
-    assert [s.slot for s in schedules] == [0, 1]
+    assert len(schedules) == protocol.MAX_SCHEDULES
+    assert len(bitmaps) == protocol.MAX_SCHEDULES
+    assert [s.slot for s in schedules] == list(range(protocol.MAX_SCHEDULES))
 
 def test_pusher_includes_multiday_event_in_progress():
     """跨天日程已经开始、当前处于持续时间内 → 必须上屏，且带上真实结束时间。"""
