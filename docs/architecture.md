@@ -51,12 +51,14 @@ LIMIT 4;
  → 连接 + 订阅 Notify（0x62750002-…）
     连接返回后轮询等待 GATT 服务解析完成（防 BlueZ "Service Discovery
     has not been performed yet" 竞态，最长 5s）
- → INIT(0x01)                    ← 设备回文本 mtu=N，确定分片大小；超时回退 bleak MTU（下限 23）
- → CAPS(0x40)                    ← 校验协议版本=01、800×480、功能位
+ → INIT(0x01)                    ← 设备回文本 mtu=N rle=1，确定分片大小；超时回退 bleak MTU（下限 23）
+ → CAPS(0x40)                    ← 校验协议版本=01、800×480、功能位（bit7 = RLE 支持）
  → BEGIN(0x41)                   ← UTC+时区(+480)+周起始+食品记录[slot,type,expiry_utc]
  → BITMAP(0x42) × N              ← 每条食品名称一张 152×20 位图，槽位 0x10+i
                                     分片写（ATT write with response），末片带 CRC-16/CCITT-FALSE
-                                    非末片无 C0 应答，末片等 42 OK；逐资源串行
+                                    非末片无 C0 应答，末片等 42 OK；逐资源串行；
+                                    设备报 FEATURE_RLE 时载荷改成 RLE 码流（flags bit3），
+                                    offset/CRC 仍按解压后字节算
  → COMMIT(0x43)                  ← flags 由服务端决定（见下节刷新策略）；等 43 OK 后
                                     按 settle 时间等屏幕物理刷新完成
 失败路径：整个会话换事务 ID 重试（退避 retry_backoff×尝试次数，默认 12s 起，
@@ -66,6 +68,9 @@ LIMIT 4;
 分片大小：`max_write = MTU - 3`；单片数据 ≤ `max_write - 14`（12 字节头 + 2 字节 CRC）。
 MTU 244 时单片约 230 字节（Linux/BlueZ 默认可用）；可配置 `EPD_FOOD_MAX_CHUNK=6`
 强制走与 Windows 网页端相同的保守分片。
+
+RLE 压缩仅在 CAPS 特征位 bit7 置位时启用（固件 v0x2C+）：380B 食品名位图实测压到
+98B，MTU 244 时从 2 帧变 1 帧；压缩后不更短则自动退回裸传。
 
 固件版本读取：版本特征 `0x62750003`（1 字节）。`GET /api/ota/device` 默认走
 5 分钟 TTL 缓存（`refresh=1` 才真正连接设备）——设备不干活时应保持休眠，

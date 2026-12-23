@@ -45,6 +45,7 @@ class EpdSession:
         self._on_log = on_log or (lambda msg: None)
         self._stage: str | None = None  # 当前协议事务阶段，超时错误归因用
         self._device_status: dict | None = None  # 连接时读到的诊断状态块（v0x28+）
+        self._rle_supported: bool = False  # CAPS 特征位 FEATURE_RLE（v0x2C+）
 
     # ---------- 生命周期 ----------
 
@@ -231,9 +232,11 @@ class EpdSession:
             )
         if caps.width <= 0 or caps.height <= 0:
             raise DeviceError(f"设备报告的分辨率异常: {caps.width}x{caps.height}", stage="handshake")
+        self._rle_supported = bool(caps.features & protocol.FEATURE_RLE)
         self._log(
             f"CAPS: 固件 0x{caps.firmware:02X} {caps.width}x{caps.height} "
-            f"食品上限 {caps.max_foods} 单包 {caps.max_data_len}B"
+            f"食品上限 {caps.max_foods} 单包 {caps.max_data_len}B "
+            f"RLE={'是' if self._rle_supported else '否'}"
         )
         return caps
 
@@ -289,7 +292,7 @@ class EpdSession:
 
             async def send_asset(asset: int, data: bytes, size: tuple[int, int]) -> None:
                 packets = protocol.bitmap_packets(
-                    transaction, asset, size[0], size[1], data, max_write
+                    transaction, asset, size[0], size[1], data, max_write, rle=self._rle_supported
                 )
                 self._log(f"发送位图槽位 0x{asset:02X}（{len(data)}B / {len(packets)} 包）")
                 for index, packet in enumerate(packets):

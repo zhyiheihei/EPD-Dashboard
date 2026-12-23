@@ -1,6 +1,6 @@
 """EPD 看板协议 v1 纯函数层。
 
-依据：EPD-nRF5/docs/dashboard-protocol-v1.md（固件 v0x1F）与网页参考实现 html/js/main.js。
+依据：EPD-nRF5/docs/dashboard-protocol-v1.md（固件 v0x2C）与网页参考实现 html/js/main.js。
 多字节整数一律大端；帧 = 命令字节 + [0x01 协议版本, ...]。
 """
 
@@ -56,6 +56,13 @@ COMMIT_DEFAULT = COMMIT_REFRESH | COMMIT_SLEEP_AFTER  # 0x03
 
 # CAPS 特征位
 FEATURE_PARTIAL_REFRESH = 1 << 6
+FEATURE_RLE = 1 << 7  # 固件 v0x2C+：BITMAP 帧可携带 RLE 码流
+
+# BITMAP 标志
+BITMAP_FLAG_BEGIN = 0x01
+BITMAP_FLAG_END = 0x02
+BITMAP_FLAG_INVERT = 0x04
+BITMAP_FLAG_RLE = 0x08  # 载荷是 RLE 码流，offset/CRC 仍按解压后字节算
 
 # BITMAP 头 12 字节 + 末片 CRC 2 字节
 BITMAP_HEADER_LEN = 12
@@ -86,6 +93,101 @@ def crc16_ccitt(data: bytes) -> int:
             else:
                 crc = (crc << 1) & 0xFFFF
     return crc
+
+
+RLE_MAX_LITERAL = 128
+RLE_MAX_RUN = 130
+RLE_MIN_RUN = 3
+
+
+def rle_compress(data: bytes, max_literal: int = RLE_MAX_LITERAL) -> bytes:
+    """RLE 编码，与 html/js/rle.js、固件 EPD/EPD_rle.c 字节一致。
+
+    重复码：`0x80 | (n - 3)` + 1 字节值，n ∈ [3, 130]
+    字面码：`n - 1` + n 字节原文，n ∈ [1, max_literal]
+    """
+    out = bytearray()
+    buf = bytes(data)
+    i = 0
+    while i < len(buf):
+        run = 1
+        while i + run < len(buf) and run < RLE_MAX_RUN and buf[i + run] == buf[i]:
+            run += 1
+        if run >= RLE_MIN_RUN:
+            out += bytes([0x80 | (run - 3), buf[i]])
+            i += run
+            continue
+        start = i
+        literal = 0
+        while i < len(buf) and literal < max_literal:
+            if i + 2 < len(buf) and buf[i] == buf[i + 1] == buf[i + 2]:
+                break
+            literal += 1
+            i += 1
+        if literal == 0:  # run < 3 时至少能收一个字面字节，进不来
+            out += bytes([0x00, buf[i]])
+            i += 1
+        else:
+            out.append(literal - 1)
+            out += buf[start : start + literal]
+    return bytes(out)
+
+
+def rle_decoded_length(codes: bytes) -> int:
+    """一段完整 RLE 码流解压后多少字节。"""
+    length = 0
+    i = 0
+    while i < len(codes):
+        control = codes[i]
+        if control & 0x80:
+            length += (control & 0x7F) + 3
+            i += 2
+        else:
+            length += control + 1
+            i += control + 2
+    return length
+
+
+def rle_decompress(codes: bytes, limit: int | None = None) -> bytes:
+    """解码 RLE 码流（服务端测试/调试用；固件侧是 EPD/EPD_rle.c）。"""
+    out = bytearray()
+    i = 0
+    while i < len(codes):
+        control = codes[i]
+        if control & 0x80:
+            if i + 1 >= len(codes):
+                raise ValueError("RLE 重复码缺值")
+            out += bytes([codes[i + 1]]) * ((control & 0x7F) + 3)
+            i += 2
+        else:
+            count = control + 1
+            if i + 1 + count > len(codes):
+                raise ValueError("RLE 字面码截断")
+            out += codes[i + 1 : i + 1 + count]
+            i += 1 + count
+        if limit is not None and len(out) > limit:
+            raise ValueError(f"RLE 解压超出上限 {limit}")
+    return bytes(out)
+
+
+def rle_chunks(data: bytes, max_chunk: int) -> list[bytes]:
+    """压成完整码流后只在码边界切帧：每帧都能独立解码（固件要求）。"""
+    if max_chunk < 2:
+        raise ValueError(f"帧太小，放不下 RLE 码: max_chunk={max_chunk}")
+    codes = rle_compress(data, min(max_chunk - 1, RLE_MAX_LITERAL))
+    chunks: list[bytes] = []
+    start = 0
+    i = 0
+    while i < len(codes):
+        control = codes[i]
+        code_len = 2 if control & 0x80 else control + 2
+        if i - start + code_len > max_chunk and i > start:
+            chunks.append(codes[start:i])
+            start = i
+        i += code_len
+    if i > start:
+        chunks.append(codes[start:])
+    return chunks
 
 
 def status_name(status: int) -> str:
@@ -261,10 +363,13 @@ def bitmap_packets(
     height: int,
     data: bytes,
     max_write: int,
+    rle: bool = False,
 ) -> list[bytes]:
     """切分一个位图资源为 BITMAP 包序列，末片自动附带 CRC。
 
     `max_write` 为特征单次写入上限（ATT MTU-3）；每片数据 ≤ max_write-12-2。
+    `rle=True` 时用 RLE 压缩（需设备 CAPS 特征位 FEATURE_RLE），压缩后不更短
+    就退回裸传。RLE 帧的 offset 指解压后位置，CRC 仍对原始位图算。
     """
     total = len(data)
     if total == 0:
@@ -278,14 +383,29 @@ def bitmap_packets(
     if budget < 1:
         raise ValueError(f"MTU 过小，无法承载位图分片: max_write={max_write}")
     crc = crc16_ccitt(data)
+
+    frames: list[tuple[int, bytes]] = []
+    use_rle = False
+    if rle:
+        chunks = rle_chunks(data, budget)
+        if sum(len(chunk) for chunk in chunks) < total:
+            use_rle = True
+            offset = 0
+            for chunk in chunks:
+                frames.append((offset, chunk))
+                offset += rle_decoded_length(chunk)
+            if offset != total:
+                raise AssertionError(f"RLE 切片解压后总长 {offset} != {total}")
+    if not use_rle:
+        for offset in range(0, total, budget):
+            frames.append((offset, data[offset : offset + budget]))
+
     packets: list[bytes] = []
-    offset = 0
-    while offset < total:
-        chunk = data[offset : offset + budget]
-        end = offset + len(chunk)
-        first = offset == 0
-        last = end == total
-        flags = (0x01 if first else 0x00) | (0x02 if last else 0x00)
+    for index, (offset, chunk) in enumerate(frames):
+        last = index == len(frames) - 1
+        flags = (BITMAP_FLAG_BEGIN if index == 0 else 0) | (BITMAP_FLAG_END if last else 0)
+        if use_rle:
+            flags |= BITMAP_FLAG_RLE
         pkt = bytearray([CMD_BITMAP, PROTOCOL_VERSION, transaction, asset, flags])
         pkt += struct.pack(">H", width)
         pkt.append(height & 0xFF)
@@ -295,7 +415,6 @@ def bitmap_packets(
         if last:
             pkt += struct.pack(">H", crc)
         packets.append(bytes(pkt))
-        offset = end
     return packets
 
 
@@ -315,11 +434,14 @@ def build_sync_time(transaction: int, now_utc: int, timezone_minutes: int) -> by
 
 
 def parse_mtu_text(data: bytes) -> int | None:
-    """INIT 后固件以文本通知 `mtu=<N>`，解析失败返回 None。"""
+    """INIT 后固件以文本通知 `mtu=<N>`（v0x2C 起附带 ` rle=1`），解析失败返回 None。"""
     try:
         text = data.decode("utf-8", errors="ignore").strip()
     except Exception:
         return None
-    if text.startswith("mtu=") and text[4:].isdigit():
-        return int(text[4:])
-    return None
+    if not text.startswith("mtu="):
+        return None
+    parts = text[4:].split()
+    if not parts:
+        return None
+    return int(parts[0]) if parts[0].isdigit() else None

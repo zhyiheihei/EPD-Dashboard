@@ -190,3 +190,99 @@ def test_parse_status_response_tolerates_truncated_tail():
     assert parsed["connect_count"] == 10
     assert parsed["last_disconnect_reason"] is None
     assert parsed["model_id"] is None
+
+
+# ---------- RLE 位图压缩（固件 v0x2C+） ----------
+
+
+def _text_bitmap_380() -> bytes:
+    """食品名位图尺寸（152x20=380B）：白底 + 12 组 5 字节点阵图形。"""
+    data = bytearray([0xFF] * 380)
+    glyph = bytes([0x18, 0x24, 0x42, 0x81, 0x42])
+    for i in range(12):
+        data[20 + i * 30 : 20 + i * 30 + len(glyph)] = glyph
+    return bytes(data)
+
+
+def test_rle_compress_reference_vectors():
+    """码型黄金值，与 html/js/rle.js 编码结果一致。"""
+    assert protocol.rle_compress(bytes([0xFF] * 5)) == bytes.fromhex("82ff")
+    assert protocol.rle_compress(bytes([0x00, 0x11, 0x22])) == bytes.fromhex("02001122")
+    assert protocol.rle_compress(bytes([0xAA, 0xAA])) == bytes.fromhex("01aaaa")
+    assert protocol.rle_compress(bytes([0x55] * 130)) == bytes.fromhex("ff55")
+    assert protocol.rle_compress(bytes([0xFF] * 3) + b"\x00" + bytes([0xFF] * 3)) == bytes.fromhex("80ff000080ff")
+    assert protocol.rle_compress(bytes([0xFF] * 131)) == bytes.fromhex("ffff00ff")
+
+
+def test_rle_text_bitmap_golden_matches_web_reference():
+    """380B 文字位图压缩后黄金字节（node 跑 rle.js 得到，固件测试同源）。"""
+    golden = "91ff" + "041824428142" + "96ff" + "04182442814296ff" * 11
+    bitmap = _text_bitmap_380()
+    assert protocol.rle_compress(bitmap).hex() == golden
+    assert protocol.rle_decompress(bytes.fromhex(golden)) == bitmap
+
+
+def test_rle_chunks_stay_on_code_boundaries():
+    bitmap = _text_bitmap_380()
+    for max_chunk in (6, 17, 244):
+        chunks = protocol.rle_chunks(bitmap, max_chunk)
+        assert all(len(chunk) <= max_chunk for chunk in chunks)
+        out = bytearray()
+        for chunk in chunks:
+            out += protocol.rle_decompress(chunk)
+        assert bytes(out) == bitmap
+    # 6B 帧下 98B 压缩流切成 25 帧（裸传需要 64 帧）
+    assert len(protocol.rle_chunks(bitmap, 6)) == 25
+
+
+def _decode_packets(packets: list[bytes]) -> bytes:
+    out = bytearray()
+    for pkt in packets:
+        assert pkt[0] == protocol.CMD_BITMAP and pkt[1] == protocol.PROTOCOL_VERSION
+        flags = pkt[4]
+        payload = pkt[12:-2] if flags & protocol.BITMAP_FLAG_END else pkt[12:]
+        out += protocol.rle_decompress(payload) if flags & protocol.BITMAP_FLAG_RLE else payload
+    return bytes(out)
+
+
+def test_bitmap_packets_rle_flags_offsets_and_crc():
+    bitmap = _text_bitmap_380()
+    raw_packets = bitmap_packets(7, 0x10, 152, 20, bitmap, max_write=40)
+    packets = bitmap_packets(7, 0x10, 152, 20, bitmap, max_write=40, rle=True)
+    assert len(packets) < len(raw_packets)  # 380B -> 98B，帧数明显更少
+    assert packets[0][4] == protocol.BITMAP_FLAG_BEGIN | protocol.BITMAP_FLAG_RLE
+    assert packets[-1][4] == protocol.BITMAP_FLAG_END | protocol.BITMAP_FLAG_RLE
+    assert all(pkt[4] & protocol.BITMAP_FLAG_RLE for pkt in packets)
+    # offset 按解压后位置累加
+    offset = 0
+    for pkt in packets:
+        assert struct.unpack_from(">H", pkt, 10)[0] == offset
+        payload = pkt[12:-2] if pkt[4] & protocol.BITMAP_FLAG_END else pkt[12:]
+        offset += protocol.rle_decoded_length(payload)
+    assert offset == len(bitmap)
+    assert struct.unpack_from(">H", packets[-1], len(packets[-1]) - 2)[0] == crc16_ccitt(bitmap)
+    assert _decode_packets(packets) == bitmap
+
+
+def test_bitmap_packets_rle_falls_back_when_not_smaller():
+    """压缩不划算（短且不可压）时退回裸传，不把 RLE 标志发出去。"""
+    data = bytes([0xAA, 0x55])
+    packets = bitmap_packets(3, 0x10, 8, 2, data, max_write=40, rle=True)
+    assert len(packets) == 1
+    assert not packets[0][4] & protocol.BITMAP_FLAG_RLE
+    assert packets[0][12:14] == data
+    assert _decode_packets(packets) == data
+
+
+def test_rle_decompress_rejects_truncated_codes():
+    with pytest.raises(ValueError):
+        protocol.rle_decompress(bytes.fromhex("82"))
+    with pytest.raises(ValueError):
+        protocol.rle_decompress(bytes.fromhex("020011"))
+
+
+def test_parse_mtu_text_with_rle_flag():
+    """固件 v0x2C 起 MTU 文本带 ` rle=1`：不能被当成解析失败回退默认 MTU。"""
+    assert parse_mtu_text(b"mtu=247 rle=1") == 247
+    assert parse_mtu_text(b"mtu=247") == 247
+    assert parse_mtu_text(b"mtu= rle=1") is None
