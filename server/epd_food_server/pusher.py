@@ -517,6 +517,21 @@ class Pusher:
             self._write_metrics()
         return status
 
+    def _device_rebooted_since_last_push(self, device_status: dict | None) -> bool:
+        """设备在上次成功推送之后是否重启过（面板 RAM 因此为空）。"""
+        if not device_status:
+            return False
+        previous_boot = self.recorded_boot_count()
+        boot = device_status.get("boot_count")
+        if previous_boot is not None and boot is not None and int(boot) < int(previous_boot):
+            return True
+        uptime = device_status.get("uptime_s")
+        last = self.recorded_push_time()
+        if uptime is None or last is None:
+            return False
+        # 设备上电时长比「距上次推送的间隔」短 → 中途重启过；30s 容时钟抖动
+        return (time.time() - last) - float(uptime) > 30
+
     def _push_blocking(self, reason: str, force_full: bool = False) -> PushStatus:
         self._in_progress = True
         started = time.monotonic()
@@ -809,11 +824,17 @@ class Pusher:
         tz_minutes = int(datetime.now(zone).utcoffset().total_seconds() // 60)
 
         async def run() -> tuple[str, dict | None]:
+            nonlocal force_full_refresh
             async with EpdSession(self._cfg) as session:
                 caps = await session.handshake()
                 # MTU 协商后再读诊断状态块（v28 设备 16B 应答帧在默认 23B
                 # MTU 下会被截断）
                 self._last_device_status = await session.read_device_status()
+                if not force_full_refresh and self._device_rebooted_since_last_push(self._last_device_status):
+                    # 面板内容只在设备 RAM 里：重启（含 OTA）后局部刷新等于把空 RAM
+                    # 写进窗口，屏幕上就是一块黑。这里补上全刷
+                    log.info("设备重启过，本次强制全刷（面板 RAM 已清空）")
+                    force_full_refresh = True
                 if caps.max_foods < len(foods):
                     log.warning("设备食品上限 %s 少于待发送 %s 条", caps.max_foods, len(foods))
                 flags = self._commit_flags(caps, force_full_refresh)

@@ -1,4 +1,5 @@
 """局部刷新（COMMIT PARTIAL 标志）协议与推送策略测试。"""
+import json
 import struct
 import sys
 import tempfile
@@ -144,3 +145,75 @@ def test_throttle_zero_interval_always_schedules():
     import asyncio
     pusher = make_throttle_pusher(0, ok=True, pushed_just_now=True)
     assert asyncio.run(_sched(pusher)) is True
+
+
+# ---------- 重启后必须先全刷（面板 RAM 为空） ----------
+
+
+def _write_state(state_dir: Path, *, pushed_seconds_ago: float, boot_count: int) -> None:
+    at = datetime.now(timezone.utc).timestamp() - pushed_seconds_ago
+    (state_dir / "last-success.json").write_text(
+        json.dumps({"at": datetime.fromtimestamp(at, timezone.utc).isoformat(), "device": "NRF_EPD_TEST"}),
+        encoding="utf-8",
+    )
+    (state_dir / "panel-state.json").write_text(json.dumps({"boot_count": boot_count}), encoding="utf-8")
+
+
+def _pusher_with_state(state_dir: Path) -> Pusher:
+    pusher = object.__new__(Pusher)
+    pusher._cfg = type(
+        "Cfg", (), {"commit_sleep": True, "state_dir": state_dir, "settle_seconds": 0, "timezone": "Asia/Shanghai"}
+    )()
+    return pusher
+
+
+def test_reboot_detected_when_uptime_shorter_than_gap(tmp_path):
+    """OTA 后：设备刚起 35s，但上次成功推送已过去 134s → 判定重启过。"""
+    _write_state(tmp_path, pushed_seconds_ago=134, boot_count=1)
+    pusher = _pusher_with_state(tmp_path)
+    assert pusher._device_rebooted_since_last_push({"uptime_s": 35, "boot_count": 1})
+    assert not pusher._device_rebooted_since_last_push({"uptime_s": 3600, "boot_count": 1})
+    assert not pusher._device_rebooted_since_last_push(None)
+
+
+def test_reboot_detected_when_boot_count_goes_backwards(tmp_path):
+    _write_state(tmp_path, pushed_seconds_ago=60, boot_count=5)
+    pusher = _pusher_with_state(tmp_path)
+    assert pusher._device_rebooted_since_last_push({"uptime_s": 86400, "boot_count": 1})
+
+
+def test_run_session_forces_full_refresh_after_reboot(monkeypatch, tmp_path):
+    """_run_session 读到重启的设备状态时，即使调用方没要求也得全刷。"""
+    import epd_food_server.pusher as pusher_mod
+
+    _write_state(tmp_path, pushed_seconds_ago=134, boot_count=1)
+    pusher = _pusher_with_state(tmp_path)
+    captured = {}
+
+    class FakeSession:
+        device_name = "NRF_EPD_TEST"
+        device_status = {"uptime_s": 35, "boot_count": 1}
+
+        def __init__(self, cfg):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def handshake(self):
+            return make_caps(0x00FF)  # 支持局部刷新
+
+        async def read_device_status(self):
+            return {"uptime_s": 35, "boot_count": 1}
+
+        async def push_foods(self, *args, **kwargs):
+            captured["commit_flags"] = kwargs["commit_flags"]
+
+    monkeypatch.setattr(pusher_mod, "EpdSession", FakeSession)
+    monkeypatch.setattr(Pusher, "_settle", lambda self, seconds=None: None)
+    pusher._run_session([], [], [], [], force_full_refresh=False)
+    assert not captured["commit_flags"] & COMMIT_PARTIAL, "重启后不该走局部刷新"
+    assert captured["commit_flags"] & COMMIT_REFRESH
