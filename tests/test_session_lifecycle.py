@@ -102,3 +102,41 @@ async def _async_status(*args, **kwargs):
 
     payload = bytes.fromhex("290100030011 1a000000000200031307".replace(" ", ""))
     return protocol.Response(protocol=1, transaction=0, command=protocol.CMD_STATUS, status=0, payload=payload)
+
+
+def test_run_session_truncates_schedules_and_bitmaps_together(monkeypatch, tmp_path):
+    """设备上报的日程上限小于待发送数量时，schedules 与 bitmaps 必须截成同一长度。"""
+    captured = {}
+
+    class LimitedSession(FakeSession):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self._caps = protocol.CapsInfo(
+                firmware=0x2D,
+                protocol=1,
+                max_schedules=2,
+                max_foods=4,
+                max_bitmap_bytes=1024,
+                features=protocol.FEATURE_PARTIAL_REFRESH | protocol.FEATURE_RLE,
+                max_data_len=244,
+                width=800,
+                height=480,
+            )
+
+        async def push_foods(self, foods, bitmaps, now_utc, tz_minutes, **kwargs):
+            captured["schedules"] = kwargs.get("schedules")
+            captured["schedule_bitmaps"] = kwargs.get("schedule_bitmaps")
+            captured["foods"] = foods
+            captured["bitmaps"] = bitmaps
+
+    pusher = make_pusher(tmp_path / "state")
+    monkeypatch.setattr("epd_food_server.pusher.EpdSession", LimitedSession)
+    monkeypatch.setattr(Pusher, "_settle", lambda self, seconds=None: None)
+
+    schedules = [protocol.ScheduleRecord(slot=i, start_utc=1000 + i, end_utc=2000 + i) for i in range(3)]
+    schedule_bitmaps = [bytes([i]) * 10 for i in range(3)]
+    pusher._run_session([], [], schedules, schedule_bitmaps, force_full_refresh=True)
+
+    assert len(captured["schedules"]) == 2
+    assert len(captured["schedule_bitmaps"]) == 2
+    assert [s.slot for s in captured["schedules"]] == [0, 1]

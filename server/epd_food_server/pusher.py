@@ -837,6 +837,10 @@ class Pusher:
                     force_full_refresh = True
                 if caps.max_foods < len(foods):
                     log.warning("设备食品上限 %s 少于待发送 %s 条", caps.max_foods, len(foods))
+                # 截断必须成对：schedules 与 bitmaps 数量不等会让整次推送在准备阶段就报错
+                schedule_limit = min(len(schedules), protocol.MAX_SCHEDULES, caps.max_schedules)
+                if schedule_limit < len(schedules):
+                    log.warning("设备日程上限 %s 少于待发送 %s 条", caps.max_schedules, len(schedules))
                 flags = self._commit_flags(caps, force_full_refresh)
                 log.info(
                     "本次推送：%s（device=%s）",
@@ -848,8 +852,8 @@ class Pusher:
                     bitmaps[: caps.max_foods],
                     now_utc,
                     tz_minutes,
-                    schedules=schedules[: min(protocol.MAX_SCHEDULES, caps.max_schedules)],
-                    schedule_bitmaps=schedule_bitmaps,
+                    schedules=schedules[:schedule_limit],
+                    schedule_bitmaps=schedule_bitmaps[:schedule_limit],
                     commit_flags=flags,
                 )
                 device = session.device_name or "unknown"
